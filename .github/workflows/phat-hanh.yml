@@ -1,0 +1,107 @@
+name: Phát hành bộ cài
+
+on:
+  push:
+    branches:
+      - 'tai-len/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: phat-hanh
+  cancel-in-progress: false
+
+jobs:
+  phat-hanh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TEN_NHANH: ${{ github.ref_name }}
+      KHO: ${{ github.repository }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ghép mảnh và kiểm tra
+        run: |
+          set -euo pipefail
+          export PYTHONUTF8=1
+          "${PY:-python3}" - <<'PY'
+          import hashlib, json, os, re, shutil, sys
+
+          def dung(loi):
+              sys.exit("DỪNG: " + loi)
+
+          m = json.load(open("cap-nhat.json", encoding="utf-8"))
+          so = str(m.get("so", ""))
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", so):
+              dung("số bản không hợp lệ")
+          if os.environ["TEN_NHANH"] != "tai-len/v" + so:
+              dung("số bản trong kê khai không khớp tên nhánh")
+          if m.get("kenh") != "video-ai-muse":
+              dung("sai kênh")
+          if not re.fullmatch(r"[0-9a-f]{128}", str(m.get("chu_ky", ""))):
+              dung("kê khai chưa ký")
+          goi = m["goi"]["windows"]
+          ten = "Video-AI-Muse-Setup-" + so + ".exe"
+          if goi.get("ten") != ten:
+              dung("tên bộ cài không khớp số bản")
+          if goi.get("url") != "https://github.com/%s/releases/download/v%s/%s" % (os.environ["KHO"], so, ten):
+              dung("địa chỉ tải trong kê khai không đúng")
+          diem = m.get("diem")
+          if not isinstance(diem, list) or not all(isinstance(d, str) for d in diem):
+              dung("thiếu các điểm mới")
+          manh = sorted(os.listdir("manh"))
+          if not manh or manh != ["phan-%03d" % i for i in range(len(manh))]:
+              dung("danh sách mảnh không liền mạch")
+          os.makedirs("ra")
+          bam, dai = hashlib.sha256(), 0
+          with open(os.path.join("ra", ten), "wb") as ra:
+              for t in manh:
+                  with open(os.path.join("manh", t), "rb") as f:
+                      for khoi in iter(lambda: f.read(1 << 20), b""):
+                          ra.write(khoi)
+                          bam.update(khoi)
+                          dai += len(khoi)
+          if dai != goi.get("kich_thuoc"):
+              dung("kích thước sau khi ghép không khớp kê khai")
+          if bam.hexdigest() != goi.get("sha256"):
+              dung("sha256 sau khi ghép không khớp kê khai")
+          shutil.copyfile("cap-nhat.json", os.path.join("ra", "cap-nhat.json"))
+          with open("ra/so.txt", "w", encoding="ascii", newline="") as f:
+              f.write(so)
+          with open("ra/ghi-chu.md", "w", encoding="utf-8", newline="\n") as f:
+              f.write("".join("- " + " ".join(d.split()) + "\n" for d in diem))
+          print("Đã ghép và kiểm xong bản " + so)
+          PY
+
+      - name: Tạo bản phát hành
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SO="$(cat ra/so.txt)"
+          THE="v$SO"
+          TEN="Video-AI-Muse-Setup-$SO.exe"
+          if NHAP="$(gh release view "$THE" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$NHAP" != "true" ]; then echo "DỪNG: bản $THE đã phát hành, không ghi đè"; exit 1; fi
+            gh release delete "$THE" --yes
+          fi
+          if gh api "repos/$GH_REPO/git/ref/tags/$THE" >/dev/null 2>&1; then echo "DỪNG: thẻ $THE đã có"; exit 1; fi
+          MOI_NHAT="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+          if [ -n "$MOI_NHAT" ] && [ "$(printf '%s\n%s\n' "$MOI_NHAT" "$THE" | sort -V | tail -n 1)" != "$THE" ]; then
+            echo "DỪNG: bản mới nhất đang là $MOI_NHAT, không phát hành lùi"; exit 1
+          fi
+          gh release create "$THE" "ra/$TEN" ra/cap-nhat.json --draft --target main --title "Video AI Muse $SO" --notes-file ra/ghi-chu.md
+          CO="$(gh release view "$THE" --json assets --jq '.assets[] | "\(.name) \(.size)"' | LC_ALL=C sort)"
+          CAN="$( (echo "$TEN $(wc -c < "ra/$TEN" | tr -d ' ')"; echo "cap-nhat.json $(wc -c < ra/cap-nhat.json | tr -d ' ')") | LC_ALL=C sort)"
+          if [ "$CO" != "$CAN" ]; then echo "DỪNG: tệp trên bản nháp không đủ hoặc sai kích thước"; exit 1; fi
+          gh release edit "$THE" --draft=false --latest
+
+      - name: Xoá nhánh tạm
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api -X DELETE "repos/$GH_REPO/git/refs/heads/$TEN_NHANH"
